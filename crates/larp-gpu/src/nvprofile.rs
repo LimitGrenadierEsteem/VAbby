@@ -344,6 +344,11 @@ pub enum Outcome {
 /// Has the bit in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
+    // GPU unit tests can create a real host. Keep the test executable out
+    // of the driver's settings database (hodenbaer #1496, 15fe5a33).
+    if cfg!(test) {
+        return Outcome::NotHere("driver profile changes disabled in GPU tests".to_owned());
+    }
     if crate::host::on_wine() {
         return Outcome::NotHere("under Wine, whose driver has no settings database".to_owned());
     }
@@ -358,12 +363,34 @@ pub fn ensure() -> Outcome {
     }
 }
 
+#[test]
+fn gpu_tests_leave_the_driver_profile_alone() {
+    assert!(matches!(ensure(), Outcome::NotHere(why) if why == "driver profile changes disabled in GPU tests"));
+}
+
 /// Before the host device is made: the setting is in this program's driver
 /// profile from here on (the module's comment). What was found or done is
 /// said in one line; a failure leaves the steps to the user.
-pub(crate) fn apply() {
+// A profile written during this process may not have been read by the driver.
+fn ready_for_gameplay(outcome: &Outcome, exempt: bool) -> bool {
+    matches!(outcome, Outcome::Set(_)) || (exempt && matches!(outcome, Outcome::NotHere(_)))
+}
+
+#[test]
+fn gameplay_requires_existing_profile_on_native_nvidia() {
+    assert!(ready_for_gameplay(&Outcome::Set(BIT), false));
+    assert!(!ready_for_gameplay(&Outcome::Written(Done { added: true, before: 0, now: BIT }), false));
+    assert!(!ready_for_gameplay(&Outcome::Refused { why: "access refused".into(), needs_administrator: true }, false));
+    assert!(!ready_for_gameplay(&Outcome::Refused { why: "other failure".into(), needs_administrator: false }, false));
+    assert!(!ready_for_gameplay(&Outcome::NotHere("missing NVAPI".into()), false));
+    assert!(ready_for_gameplay(&Outcome::NotHere("Wine or test".into()), true));
+}
+
+pub(crate) fn apply() -> bool {
+    let outcome = ensure();
+    let ready = ready_for_gameplay(&outcome, cfg!(test) || crate::host::on_wine());
     let setting = format_args!("{SETTING:#010x}");
-    match ensure() {
+    match outcome {
         Outcome::NotHere(why) => tracing::debug!(why, "NVIDIA driver profile: nothing set, no NVAPI driver settings here"),
         Outcome::Set(now) => {
             tracing::info!(%setting, value = format_args!("{now:#010x}"), "NVIDIA driver profile: the shader heap setting is set");
@@ -381,7 +408,7 @@ pub(crate) fn apply() {
             bit = format_args!("{BIT:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
-             run `larp nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
+             run `vodka.exe nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
              it by hand in this program's profile (NVIDIA Profile Inspector)"
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
@@ -392,6 +419,7 @@ pub(crate) fn apply() {
              profile (NVIDIA Profile Inspector)"
         ),
     }
+    ready
 }
 
 /// `larp nvprofile`: [`ensure`], said in one line on standard output. The
